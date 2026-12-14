@@ -265,6 +265,7 @@ console.log('shape radius tests: passed');
   fine({ kind: 'flow', dir: 'right', nodes, links: [{ from: 'a', to: 'b', label: 'then', flow: true }, { from: 'b', to: 'c' }] }, 'a flow');
   assert.match(checkFlow({ nodes: [nodes[0]] })[0], /needs nodes \(at least 2/);
   assert.match(checkFlow({ nodes, links: [{ from: 'a', to: 'zz' }] })[0], /link 1: no node has the id "zz" \(nodes: "a", "b", "c", "d"\)/, 'an unknown id is named, with the ones there are');
+  assert.match(checkFlow({ nodes: [{ id: 'node1', text: 'A' }, { id: 'node2', text: 'B' }], links: [{ from: 'node-1', to: 'node2' }] })[0], /did you mean "node1"/, 'a close id gets a suggestion');
   assert.match(checkFlow({ nodes: [...nodes, nodes[0]], links: [{ from: 'a', to: 'b' }] })[0], /two nodes share the id "a"/);
   assert.match(checkFlow({ nodes, links: [{ from: 'a', to: 'a' }] })[0], /goes from "a" to itself/);
   assert.match(checkFlow({ nodes, links: [] }).join(' '), /needs links/);
@@ -364,6 +365,7 @@ console.log('shape radius tests: passed');
   const tri = [{ id: 'A', x: 0, y: 0 }, { id: 'B', x: 4, y: 0 }, { id: 'C', x: 1, y: 3 }];
   fine({ kind: 'geometry', vertices: tri, lines: [{ from: 'A', to: 'B', label: 'c' }, { from: 'B', to: 'C' }, { from: 'C', to: 'A', dash: true }], angles: [{ at: 'A', from: 'B', to: 'C', label: 'α' }], circles: [{ at: 'A', r: 1 }] }, 'a figure');
   assert.match(one({ kind: 'geometry', vertices: tri, lines: [{ from: 'A', to: 'D' }] })[0], /line 1: no vertex has the id "D" \(vertices: "A", "B", "C"\)/);
+  assert.match(one({ kind: 'geometry', vertices: tri, lines: [{ from: 'A ', to: 'B' }] })[0], /ids can't contain spaces; write "A"/, 'a space in an id gets the fix');
   assert.match(one({ kind: 'geometry', vertices: tri, lines: [{ from: 'A', to: 'B' }], angles: [{ at: 'A', from: 'A', to: 'B' }] })[0], /must be three different vertices/);
   assert.match(one({ kind: 'geometry', vertices: tri, circles: [{ at: 'A', r: 0 }] })[0], /r must be above 0/);
   assert.match(one({ kind: 'geometry', vertices: tri })[0], /needs lines/);
@@ -375,6 +377,11 @@ console.log('shape radius tests: passed');
   assert.match(one({ kind: 'quiz', questions: [{ ...q, options: ['Mars', 'mars '] , answer: 'Mars' }] })[0], /two options are the same/);
   assert.ok(!ok({ beats: [{ say: 'x', marks: [{ kind: 'quiz', questions: [{ ...q, options: ['only one'] }] }] }] }), 'a question needs two options');
   assert.match(one({ kind: 'quiz' })[0], /needs questions/);
+  // #261: a round of 20 questions fits on one card, so its score isn't split across two.
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ ...q, text: `Question ${i + 1}?` }));
+  assert.equal(LIMITS.questions, 20);
+  fine({ kind: 'quiz', questions: many(20) }, 'a quiz of 20 questions');
+  assert.ok(!ok({ beats: [{ say: 'x', marks: [{ kind: 'quiz', questions: many(21) }] }] }), 'no more than 20 questions');
   // A quiz answered on screen: the score and what was missed, in words for the model's next request.
   const { quizNote } = await import('../draw.mjs');
   const [qb] = await resolveTargets([{ say: 'x', marks: [{ kind: 'quiz', title: 'Planets', questions: [q, { text: 'Biggest planet?', options: ['Jupiter', 'Saturn'], answer: 'Jupiter' }, { text: 'Red planet?', options: ['Mars', 'Venus'], answer: 'Mars' }] }] }], {});
@@ -382,6 +389,7 @@ console.log('shape radius tests: passed');
   assert.equal(quizNote(qb.marks[0], [1, 1]), 'They answered the quiz “Planets” on screen by clicking: 1 of 3 right. Missed: “Biggest planet?” (they picked “Saturn”; the answer is “Jupiter”); “Red planet?” (they skipped it; the answer is “Mars”).');
   assert.match(quizNote(qb.marks[0], ['x', 99, -1]), /0 of 3 right/, 'anything that is not one of the options counts as skipped');
   assert.equal(quizNote(undefined, [0]), null, 'a quiz that is no longer on screen says nothing');
+  assert.equal(quizNote(qb.marks[0], [1, 0, 0], 2), 'They answered the quiz “Planets” on screen by clicking: 3 of 3 right after another go at the 2 they missed.', 'a retry of the missed ones says so');
   console.log('geometry and quiz tests: passed');
 
   // what reaches the overlay is already worked out
@@ -425,6 +433,8 @@ console.log('shape radius tests: passed');
   assert.equal(emptyMarks.beats[0].marks[0].heading, 'Ben 23 vs Ben Prime', 'marks: [] with the card on the beat');
   const onCall = tidy({ card_size: 'small', items: ['Open Windows Settings'], heading: 'Change Your Wallpaper', beats: [{ say: 'Here.', marks: [{ kind: 'card' }] }] });
   assert.deepEqual(onCall.beats[0].marks, [{ kind: 'card', card_size: 'small', items: ['Open Windows Settings'], heading: 'Change Your Wallpaper' }]);
+  assert.deepEqual(tidy({ beats: [{ say: 'Go.', marks: ['check'] }] }).beats[0].marks, [{ kind: 'check' }], 'a bare kind string is a mark');
+  assert.deepEqual(tidy({ beats: [{ say: 'Buy.', marks: [{ kind: 'ring', at: 'Buy now' }] }] }).beats[0].marks, [{ kind: 'ring', at: { text: 'Buy now' } }], 'a word place is a text place');
   const sayOnCall = tidy({ say: 'Groups.', beats: [{ kind: 'mindmap', title: 'Groups', branches: [{ text: 'Metals' }, { text: 'Gases' }] }] });
   assert.equal(sayOnCall.beats[0].say, 'Groups.'); assert.equal(sayOnCall.beats[0].marks[0].kind, 'mindmap'); assert.deepEqual(checkDraw(sayOnCall), []);
   const button = tidy({ beats: [{ say: 'Go.', marks: [{ kind: 'button', label: 'Open Settings', action: { do: 'open', value: 'ms-settings:' } }] }] });
@@ -443,4 +453,59 @@ console.log('shape radius tests: passed');
   assert.deepEqual(checkDraw(a), [], 'and nothing else is wrong with it');
   const b = DrawArgs.parse({ say: 'WWII timeline', beats: [{ marks: [{ kind: 'point', at: { text: 'Start' } }] }, { say: 'The end.', marks: [] }] });
   assert.deepEqual(b.beats.map((x) => x.say), ['WWII timeline', 'The end.'], "the call's line goes on its first beat");
+}
+
+// Run the overlay's layout with fixed text metrics, without mounting any DOM or starting the animation loop.
+{
+  const { readFileSync } = await import('node:fs');
+  const { flowLayers } = await import('../draw.mjs');
+  const src = (name) => readFileSync(new URL(`../../../roamies/${name}.js`, import.meta.url), 'utf8');
+  const doc = { documentElement: { style: { setProperty() {} } }, addEventListener() {}, createElement: () => ({ style: {}, setAttribute() {}, getContext: () => ({ measureText: (s) => ({ width: s.length * 7 }) }) }) };
+  const ink = src('ink').replace('R.ink = {', 'R.layout = { layoutFlow, xf, shapeRadius, openingScale, fitFlow, modelLabel, labelBox, graphDots }; R.ink = {');
+  const load = new Function('window', 'document', 'matchMedia', 'addEventListener', 'innerWidth', 'innerHeight', `${src('glass')}\n${ink}`);
+  function viewport(width, height) {
+    const win = { Roamie: {} };
+    load(win, doc, () => ({ matches: true }), () => {}, width, height);
+    return win.Roamie.layout;
+  }
+  const { layoutFlow, xf, shapeRadius: radius, openingScale, modelLabel, labelBox } = viewport(390, 900);
+  assert.equal(openingScale({ card_size: 'small' }, 280, 180), 0.8);
+  assert.equal(openingScale({}, 280, 180), 1);
+  assert.equal(openingScale({ card_size: 'large' }, 280, 180), 1.1);
+  assert.ok(openingScale({ card_size: 'large' }, 560, 180) * 560 <= 340, 'large cards stay in the narrow viewport');
+  const label = modelLabel('Event horizon and singularity');
+  assert.ok(label.rows.length > 1);
+  for (const [x, y] of [[12, 6], [160, 110], [308, 216]]) {
+    const [left, top, w, h] = labelBox(x, y, label, 320, 236, []);
+    assert.ok(left >= 8 && left + w <= 312 && top >= 4 && top + h <= 228, 'moving labels stay within the model');
+  }
+  const desktop = viewport(1194, 778);
+  const dots = [{ x: -1, y: 3 }, { x: 0, y: 4 }, { x: 2, y: 2 }, { x: 2, y: 5 }];
+  assert.deepEqual(desktop.graphDots({ dots, x_range: [0, 2], y_range: [4, 2] }), dots.slice(1, 3), 'only visible dots get callouts, including axis endpoints');
+  assert.deepEqual(desktop.graphDots({ dots }), dots);
+  const chain = ['Massive star burns fuel', 'Fuel runs out', 'Core collapses inward', 'Supernova blows off outer layers', 'Black hole remains'].map((text, i) => ({ id: String(i), text }));
+  const edges = chain.slice(1).map(({ id }, i) => ({ from: String(i), to: id }));
+  const compact = desktop.fitFlow({ dir: 'right', nodes: chain, links: edges, lay: flowLayers(chain, edges) });
+  assert.ok(compact.W < 320 && compact.H < 400 && compact.nodes.length === 5, 'five steps stack instead of spanning the desktop');
+  assert.ok(desktop.openingScale({ card_size: 'large' }, 847, 114) * 847 <= 1194 * 0.35);
+  assert.equal(radius(300, 28, 4), 4, 'screen marks keep the actual field radius');
+  assert.equal(radius(90, 28), 14, 'a thin button stays a pill');
+  assert.deepEqual(xf({ ox: 20, oy: 40, dx: 7, dy: -3, k: 0.5 }, [40, 90, 200, 48]), [37, 62, 100, 24], 'card controls follow both zoom and drag');
+  const nodes = ['Start', 'Review the changes before sharing', 'تعديل', 'Finish'].map((text, i) => ({ id: String(i), text }));
+  const links = [['0', '1'], ['1', '2'], ['1', '3'], ['2', '1']].map(([from, to], i) => ({ from, to, label: ['Next', 'Revise', 'Send', 'Retry'][i] }));
+  const lay = flowLayers(nodes, links);
+  for (const right of [true, false]) {
+    const flow = layoutFlow({ nodes, links, lay }, right, 92);
+    assert.equal(flow.nodes.length, nodes.length);
+    assert.equal(flow.links.length, links.length);
+    const inside = (x, y) => x >= 0 && y >= 0 && x <= flow.W && y <= flow.H;
+    for (const a of flow.nodes) {
+      assert.ok(inside(a.x, a.y) && inside(a.x + a.w, a.y + a.h));
+      for (const b of flow.nodes) if (a !== b) assert.ok(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, 'nodes do not overlap');
+    }
+    for (const { pts, label, len } of flow.links) {
+      assert.ok(len > 0 && pts.every(([x, y]) => inside(x, y)), 'routed paths stay on the card');
+      assert.ok(inside(label.x, label.y) && inside(label.x + label.rows[0].length * 7, label.y), 'link labels stay on the card');
+    }
+  }
 }

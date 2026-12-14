@@ -27,6 +27,8 @@
   window.__roamieBuddy = (m) => { Roamie.wake?.(); Roamie.buddy.onEvent?.(m); };
   // handsBusy: Roamies is acting in another app (it may take the real cursor), so clicks always go through.
   let hot = null, cursor = null, handsBusy = false;
+  // A pinned Roamie: the request last applied, so a screen size or scale change puts it back on the right corner.
+  let pinAsk = null;
   // Linux ("x11" or "wayland", set by the shell): clicks are let through by region instead (below).
   const LINUX = !!window.ROAMIE_LINUX;
   const setHot = (h) => { if (!LINUX && h !== hot) { hot = h; invoke('set_hot', { hot: h }).catch(() => { hot = null; }); } };
@@ -40,8 +42,10 @@
   };
   // The shell only sends the cursor when it moves, but what's under a resting cursor can change (an Allow button
   // grows into place there while a reply is spoken): look again a few times a second, or a click on it goes to the
-  // app below until the mouse moves. Linux sends its click areas on a timer of its own (below).
-  if (!LINUX) setInterval(() => { if (cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game); }, 120);
+  // app below until the mouse moves. Linux sends its click areas instead (below).
+  let checkPointer = () => {
+    if (cursor && window.Roamie?.ptr) setHot(Roamie.ptr(cursor[0], cursor[1]) && !handsBusy && !Roamie.game);
+  };
   // macOS: a fullscreen game is in front (fullscreen.rs). It holds the cursor, so every click is its own and the
   // Sidekick stops following the cursor (agent.js).
   window.__roamieGame = (on) => { if (!window.Roamie) return; Roamie.game = !!on; if (on) setHot(false); };
@@ -51,8 +55,16 @@
   // bubbles, cards and buttons) and the shell makes them the window's input shape. X11 sessions work the same way.
   if (LINUX) {
     let sent = '', sentAt = 0;
-    setInterval(() => {
+    checkPointer = () => {
       if (!window.Roamie?.hitTest) return;
+      // Acting in another app: let every click through (the pet can sit where the click lands).
+      if (handsBusy) {
+        if (sent !== '') {
+          sent = ''; sentAt = performance.now();
+          invoke('set_hit_rects', { rects: [] }).catch(() => { sent = null; });
+        }
+        return;
+      }
       const rects = [];
       const grown = (r) => rects.push(Math.floor(r[0]) - 8, Math.floor(r[1]) - 8, Math.ceil(r[2]) + 16, Math.ceil(r[3]) + 16);
       for (const r of Roamie.inkRects?.() ?? []) grown(r);
@@ -71,7 +83,7 @@
       if (key === sent && now - sentAt < 2000) return;
       sent = key; sentAt = now;
       invoke('set_hit_rects', { rects }).catch(() => { sent = ''; });
-    }, 120);
+    };
   }
 
   let agent = null;
@@ -171,6 +183,19 @@
   let waveTurn = false, research = false, heardText = false, spoken = '', fromWeb = false, listenTake = 0;
   // agentish: they asked for an agent, so the agents' corner hatches one instead of the thought cloud.
   let agentish = false;
+  let cancelled = false, stoppingVoice = false;
+  const stopCapsule = (via) => {
+    dropAutoListen();
+    if (responding || N().speaking || Roamie.voiceOut?.playing()) {
+      cancelled = responding;
+      if (research) panel()?.close();
+      getAgent()?.cards?.dismissTrail?.();
+      stoppingVoice = true;
+      send({ type: 'menu', id: 'stop', via });
+      Roamie.voiceOut?.stop();
+    }
+    N().close();
+  };
   // An answer that turns into points (or cites sources) reads better on the card than in a bubble.
   const LISTY = /\n\s*(?:[-*•]|\d+[.)])\s+\S|\n\s*sources?\s*:/i;
   const panel = () => {
@@ -189,6 +214,8 @@
   // One place per setting: in notch mode everything (state and replies) is in the capsule.
   const capR = notchOn;
   const N = () => Roamie.notch;
+  // With the capsule on, a Roamie still out by the cursor from before goes, so the two never show together (#165).
+  const sendRoamieAway = () => { const a = getAgent(); if (a?.visible && !responding) a.hide(); };
   if (Roamie.notch) Roamie.notch._busy = () => responding;
   const toolWords = (anim) => {
     if (anim.tool === 'web') return webStatus(anim);
@@ -276,6 +303,18 @@
   function agentEvent(e) {
     const a = getAgent();
     if (!a) return;
+    // Drain the cancelled turn's cleanup, but never reopen its UI for late words or 'Okay, stopping'.
+    if (e.type === 'start') { cancelled = false; listenTake++; }
+    if (cancelled && e.type !== 'ink_clear' && e.type !== 'ink_stale') {
+      if (e.type === 'done' || e.type === 'error') {
+        responding = cancelled = research = waveTurn = false;
+        a.working?.(false); endTalk();
+        if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
+        for (const j of [current, ...jobs]) if (j && j.result === undefined) settle(j.id, true);
+        reportSaid(null);
+      } else if (e.type === 'tool_end') settle(e.id, e.isError);
+      return;
+    }
     switch (e.type) {
       case 'start':
         dropAutoListen();
@@ -338,7 +377,7 @@
           if (!text) break;
           // say() morphs an open thought cloud into the speech bubble, so drop the thought handle.
           thought = null;
-          speech = a.say('', { stream: true, mood: nextMood });
+          speech = a.say('', { stream: true, mood: nextMood, ghost: !!Roamie.liveSpoken });
           nextMood = null;
         }
         speech.append(text);
@@ -401,18 +440,24 @@
         nextMood = MOODS[e.action] ?? null;
         if (!capR()) a.act(e.action);
         break;
-      case 'done':
+      case 'done': {
         responding = false;
         a.working?.(false);
+        // The answer went to the research card, not the bubble: nothing in the bubble to rate.
+        const inBubble = !research;
         if (agentish) { agentish = false; Roamie.agentHome?.hatchOff(); }
         if (research) panel()?.end(fromWeb ? 'From the web' : 'Answer');
         research = waveTurn = false;
         endTalk();
-        // A request that did something can be rated: Good or Wrong under the reply (the sidecar learns from it).
-        if (notchOn()) N().done({ speech: e.speech, ...(e.rate ? { rate: (good) => send({ type: 'feedback', good }) } : {}) });
+        // A request that did something can be rated: Was this right? Yes / No under the reply (the sidecar learns from
+        // it), in the capsule or, beside the cursor, in the bubble.
+        const onRate = e.rate ? (good) => send({ type: 'feedback', good }) : null;
+        if (notchOn()) N().done({ speech: e.speech, ...(onRate ? { rate: onRate } : {}) });
+        else if (onRate && inBubble) a.rate?.(onRate);
         if (e.listen) waitThenListen(e.listen);
         reportSaid(e.speech);
         break;
+      }
       case 'error':
         dropAutoListen();
         responding = false;
@@ -423,9 +468,9 @@
         endTalk();
         reportSaid(e.speech);
         for (const j of [current, ...jobs]) if (j && j.result === undefined) settle(j.id, true);
-        if (capR()) N().fail(e.message);
+        if (capR()) N().fail(e.message, e.speech);
         else if (notchOn()) N().close();
-        else a.say(e.message, { mood: 'concerned' });
+        else a.say(e.message, { mood: 'concerned', tone: 'error' });
         break;
     }
   }
@@ -443,7 +488,8 @@
       if (ask) finishAsk(null);
       endTalk();
       heard = null;
-      panel()?.close();
+      // Kept up (#199): talking again, or Auto-listen opening the mic, leaves the card to read.
+      if (!Roamie.keepReplies) panel()?.close();
       listenTake++;
       // Notch mode: the capsule listens (the cursor pill is switched off then, voice/wave.swift).
       if (notchOn()) {
@@ -463,21 +509,25 @@
         return;
       }
       listen = a.listen({ placeholder: m.mode === 'handsfree' ? 'Listening… tap again to send' : 'Listening…' });
-    } else if (m.type === 'partial') { listen?.set(m.text); if (notchOn()) N().heard(m.text); }
+    // In a live conversation (Roamie.live) what they say isn't written out: it's a conversation, not dictation.
+    } else if (m.type === 'partial') { if (!Roamie.live) { listen?.set(m.text); if (notchOn()) N().heard(m.text); } }
     else if (m.type === 'level') { listen?.level(m.v); if (notchOn()) N().level(m.v); }
     else if (m.type === 'state' && m.state === 'processing') listen?.processing();
     else if (m.type === 'final') {
       heardText = true;
-      if (notchOn()) { N().heard(m.text); N().think(); }
+      if (notchOn()) {
+        if (!Roamie.live) N().heard(m.text);
+        N().think();
+        // Only a missing start needs a timeout. A real turn owns its own playback and reading time.
+        const take = listenTake;
+        setTimeout(() => { if (take === listenTake && !responding && !ask && N()?.active && !N().speaking) N().close(); }, 20000);
+      }
       // Keep what was heard on screen until the agent starts thinking.
-      if (listen) { listen.set(m.text).processing(); heard = listen; listen = null; }
+      if (listen) { (Roamie.live ? listen : listen.set(m.text)).processing(); heard = listen; listen = null; }
       Roamie.sfx?.play('heard');
     } else if (m.type === 'state' && m.state === 'idle') {
       // Nothing was heard (or it was cancelled): no answer is coming for that talk.
-      if (m.cancelled || !heardText) { waveTurn = false; if (notchOn() && !responding && !ask) N().close(); }
-      // Heard, but no turn ever started (or it never ended): don't leave 'Thinking' up for good.
-      // Only for this take: a newer one (talking again within the 20 s) keeps its capsule.
-      else if (notchOn()) { const take = listenTake; setTimeout(() => { if (take === listenTake && !responding && !ask && Roamie.notch?.active) N().close(); }, 20000); }
+      if (m.cancelled || !heardText) { waveTurn = false; if (notchOn() && !responding && !ask && !N().speaking) N().close(); }
       heardText = false;
       listen?.close(); listen = null;
       if (heard) { const h = heard; setTimeout(() => { if (heard === h) { h.close(); heard = null; } }, 4000); }
@@ -493,25 +543,54 @@
     dispatchEvent(new Event('resize')); // the screen's scale may differ even when its size doesn't
     for (const m of q) window.__roamieHost(m);
   };
+  addEventListener('resize', () => { if (pinAsk) requestAnimationFrame(() => pinAt(pinAsk)); });
+
   window.__roamieMoved = () => {
     dropAutoListen();
     const a = getAgent();
     if (ask) finishAsk(null);
     endTalk(); listen?.close(); listen = null;
     if (a?.visible) a.hide({ instant: true });
-    Roamie.notch?.close();
+    if (!responding && !Roamie.notch?.speaking) Roamie.notch?.close();
     if (held) return;
     held = { q: [], t: setTimeout(flush, 150) };
     addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(flush)), { once: true });
   };
 
+  // Pin the Roamie: a corner (top-right, bottom-left, ...) or screen px, kept clear of the work area edges.
+  const pinAt = (m) => {
+    const a = getAgent();
+    if (!a) return null;
+    pinAsk = m.release ? null : m;
+    if (m.release) { a.unpin?.(); return null; }
+    const S = Roamie.safe ?? {};
+    const r = a.pos?.r ?? 36;
+    const pad = Number.isFinite(m.margin) ? Math.max(0, m.margin) : 14;
+    const c = String(m.corner || '').toLowerCase();
+    // Its whole drawing, not just the body: the same room agent.js keeps (spotOK), with the bubble above it.
+    const side = r * 1.6, top = r * 1.8, low = r * 1.5;
+    const L = (S.left || 0) + side, Rt = innerWidth - (S.right || 0) - side, T = (S.top || 0) + top, B = innerHeight - (S.bottom || 0) - low;
+    let x = Number.isFinite(m.x) ? m.x : /right/.test(c) ? Rt - pad : /left/.test(c) ? L + pad : innerWidth / 2;
+    let y = Number.isFinite(m.y) ? m.y : /bottom/.test(c) ? B - pad : /top/.test(c) ? T + pad : innerHeight / 2;
+    x = Math.max(L, Math.min(Rt, x));
+    y = Math.max(T, Math.min(B, y));
+    a.pin?.(Math.round(x), Math.round(y));
+    return { x: Math.round(x), y: Math.round(y) };
+  };
+
   window.__roamieHost = (m) => {
     Roamie.wake?.(); // the frame loop naps while the sidekick is hidden
-    if (m.kind === 'speech') { Roamie.voiceOut?.handle(m); return; } // plays on, even while it changes screens
+    if (m.kind === 'speech') {
+      // Discard buffered chunks until the sidecar acknowledges stop (also sent before a new voice).
+      if (m.stop) stoppingVoice = false;
+      if (!stoppingVoice || m.end) Roamie.voiceOut?.handle(m);
+      return;
+    }
     if (m.kind === 'volume') { Roamie.voiceOut?.setVolume(m.v); if (Roamie.sfx) Roamie.sfx.volume = m.v; return; }
     if (held) { held.q.push(m); return; }
-    if (m.kind === 'notch') { if (Roamie.notch) { Roamie.notch.enabled = !!m.on; if (m.style) Roamie.notch.style = m.style; if (!m.on) Roamie.notch.close(); } return; }
+    if (m.kind === 'notch') { if (Roamie.notch) { Roamie.notch.enabled = !!m.on; if (m.style) Roamie.notch.style = m.style; if (!m.on) Roamie.notch.close(); else sendRoamieAway(); } return; }
     if (m.kind === 'sound') { if (Roamie.sfx) Roamie.sfx.enabled = m.on; return; }
+    if (m.kind === 'keep_replies') { Roamie.keepReplies = !!m.on; return; }
     if (m.kind === 'size') { for (const t of Roamie.tiles ?? []) t.creature.setForm?.(m.size); return; }
     if (m.kind === 'look') {
       for (const t of Roamie.tiles ?? []) t.creature.setLook?.(m.look);
@@ -520,6 +599,7 @@
       return;
     }
     if (!getAgent()) return;
+    if (m.kind === 'avatar_pin') { pinAt(m); return; }
     if (m.kind === 'agents') {
       // A launch flies out of the visible Roamie (or from the cursor); the hatch, when there is one, wins.
       const a = getAgent();
@@ -545,28 +625,31 @@
     if (m.kind === 'summon') {
       // ⌃⌥S toggles; the menu's Show Sidekick only ever shows. With the capsule on, it's the capsule that comes out.
       if (notchOn()) {
+        sendRoamieAway();
         if (!N().active) N().hello();
-        else if (!m.show) {
-          if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
-          N().close();
-        }
+        else if (!m.show) stopCapsule('hide');
         return;
       }
       const a = getAgent();
-      if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); }
+      if (m.show || !a.visible) { if (a.show({ summoned: true })) a.act('wave'); Roamie.agentHome?.show?.(); }
       else {
         // Sent away mid-answer: it stops talking too, like Esc (#108).
         if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'hide' }); Roamie.voiceOut?.stop(); }
         a.hide();
+        // The agents' corner is part of the same summon: it leaves too, and comes back with the next one.
+        Roamie.agentHome?.hide?.();
       }
       return;
     }
-    if (m.kind === 'say') { if (!ask || ask.bar) { if (capR()) N().say(m.text); else getAgent().say(m.text, { mood: m.mood ?? null }); } } // the field leaves the bubble free
+    if (m.kind === 'say') { if (!ask || ask.bar) { if (capR()) N().say(m.text, m.speech); else getAgent().say(m.text, { mood: m.mood ?? null }); } } // the field leaves the bubble free
     else if (m.kind === 'ask') openAsk(m);
     else if (m.kind === 'cancel_ask') { if (ask?.id === m.id) { ask.id = null; finishAsk(null); } }
     else if (m.kind === 'agent') onAgent(m.e);
     else if (m.kind === 'voice') onVoice(m);
     else if (m.kind === 'list') Roamie.ink?.reminders(m);
+    // A live conversation started or ended (sidecar live.mjs): replies are heard, not captioned (agent.js), meanwhile.
+    // liveSpoken: replies are said out loud, so their bubbles can go (with replies as text only, they stay).
+    else if (m.kind === 'live') { Roamie.live = !!m.on; Roamie.liveSpoken = !!m.on && !!m.spoken; Roamie.sfx?.play(m.on ? 'listen' : 'tick'); }
     else if (m.kind === 'front_window') Roamie.sidebar?.front(m);
   };
 
@@ -577,13 +660,18 @@
   // way out once the Roamie has gone). Cards left on screen have their own close button and don't hold Esc. The
   // reminders card does while it shows (it goes by itself in a few seconds).
   // A voice turn counts too: on macOS the sidekick steps away while the mic is on and until the answer shows.
-  const up = () => !!(getAgent()?.visible || Roamie.notch?.active || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing());
+  const up = () => !!(getAgent()?.visible || responding || Roamie.notch?.active || ask || Roamie.panel?.isOpen || Roamie.ink?.playing || Roamie.ink?.loose || Roamie.ink?.reminding || hearing || waveTurn || Roamie.voiceOut?.playing());
   function onEsc() {
     dropAutoListen();
     const a = getAgent();
     if (!a || !up()) return;
     if (ask) { finishAsk(null); return; }
-    if (hearing) { hearing = false; send({ type: 'listen_cancel' }); return; }
+    if (hearing) { hearing = false; send({ type: 'listen_cancel' }); if (notchOn()) N().close(); return; }
+    if (notchOn() && (responding || N().speaking || Roamie.voiceOut?.playing())) {
+      stopCapsule('esc');
+      if (Roamie.panel?.isOpen) Roamie.panel.close();
+      return;
+    }
     if (responding || Roamie.voiceOut?.playing()) { send({ type: 'menu', id: 'stop', via: 'esc' }); Roamie.voiceOut?.stop(); return; }
     // A drawing on screen: Esc takes it all away (and the sidecar forgets its parts).
     if (Roamie.ink?.busy) { Roamie.ink.clear({ all: true }); send({ type: 'ink_cleared' }); return; }
@@ -592,11 +680,13 @@
     Roamie.notch?.close();
     if (a.visible) a.hide();
   }
+  // Share one wakeup; cards can still take clicks even with nothing holding Esc.
   let escUp = null;
   setInterval(() => {
+    checkPointer();
     const on = up();
     if (on !== escUp) { escUp = on; invoke('esc_watch', { on }).catch(() => { escUp = null; }); }
-  }, 150);
+  }, 120);
 
   // Start hidden in auto mode and tell the brain we're listening. It replies with the sound setting,
   // and a greeting wave unless the setup guide is about to open.

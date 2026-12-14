@@ -7,7 +7,7 @@ import { checkUrl } from './safety.mjs';
 import { COUNTRIES } from './countries.mjs';
 
 export const LIMITS = { beats: 12, marks: 40, points: 200, parts3d: 40, atoms: 120, photoBytes: 800_000, iconBytes: 64_000,
-  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 6, cardsShown: 8 };
+  nodes: 16, links: 24, columns: 6, rows: 12, bars: 12, labels: 8, pins: 12, shade: 40, routes: 8, steps: 10, tex: 300, vertices: 16, questions: 20, cardsShown: 8 };
 export const TONES = ['accent', 'teal', 'amber', 'coral', 'lilac', 'sky', 'lime', 'red', 'white'];
 // Marks on the real screen (they need a place on it), actions in apps, and cards drawn on calm space.
 export const SCREEN = ['point', 'target', 'hover', 'ring', 'frame', 'underline', 'strike', 'check', 'cross', 'connect', 'trace', 'num', 'label', 'write', 'scroll', 'spotlight', 'highlight', 'line', 'curve', 'arrow', 'circle', 'rect'];
@@ -96,7 +96,43 @@ const vecs = (o, keys) => Object.fromEntries(Object.entries(o).map(([k, v]) => [
 // Lists and places sent as JSON text ("[{…}]"), as DeepSeek does, are read as what they say.
 const SHAPED = new Set(['at', 'to', 'tie', 'points', 'items', 'branches', 'sources', 'x_range', 'y_range', 'plots', 'dots', 'keys', 'events', 'parts',
   'nodes', 'links', 'columns', 'rows', 'bars', 'labels', 'shade', 'pins', 'routes', 'steps', 'vertices', 'lines', 'angles', 'circles', 'questions', 'action', 'marks', 'beats', 'edit']);
-const unjson = (v) => { if (typeof v !== 'string' || !/^\s*[[{]/.test(v)) return v; try { return JSON.parse(v); } catch { return v; } };
+// Near-JSON as free models write it (#240: Nemotron's Python-style steps), turned into JSON, as jsonrepair and vLLM's
+// pythonic parser do: 'single quotes', True/False/None, unquoted keys, trailing commas. null when it isn't that.
+function loosen(s) {
+  let out = '';
+  for (let i = 0; i < s.length;) {
+    const c = s[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1, str = '';
+      for (; j < s.length && s[j] !== c; j++) {
+        if (s[j] === '\\' && j + 1 < s.length) { j++; str += s[j] === "'" ? "'" : `\\${s[j]}`; }
+        else str += s[j] === '"' ? '\\"' : s[j] < ' ' ? JSON.stringify(s[j]).slice(1, -1) : s[j];
+      }
+      if (j >= s.length) return null;
+      out += `"${str}"`; i = j + 1;
+    } else if (/[A-Za-z_$]/.test(c)) {
+      const word = /^[\w$]+/.exec(s.slice(i))[0], after = s.slice(i + word.length).trimStart()[0];
+      const lit = { True: 'true', False: 'false', None: 'null', true: 'true', false: 'false', null: 'null' }[word];
+      if (after === ':') out += JSON.stringify(word);
+      else if (lit) out += lit;
+      else return null;
+      i += word.length;
+    } else if (c === ',' && /^\s*[\]}]/.test(s.slice(i + 1))) i++;
+    else { out += c; i++; }
+  }
+  return out;
+}
+// A list or object sent as text: strict JSON, near-JSON (above), in a ```code fence```, or JSON inside a JSON string.
+// Anything else stays the text it was.
+export const unjson = (v, depth = 0) => {
+  if (typeof v !== 'string') return v;
+  const s = v.trim().replace(/^```[\w-]*\s*([^]*?)\s*```$/, '$1');
+  if (depth < 2 && /^"[^]*"$/.test(s)) { try { const x = unjson(JSON.parse(s), depth + 1); return typeof x === 'string' ? v : x; } catch { return v; } }
+  if (!/^[[{]/.test(s)) return v;
+  try { return JSON.parse(s); } catch { /* not strict JSON: try near-JSON */ }
+  const fixed = loosen(s);
+  try { const x = fixed == null ? null : JSON.parse(fixed); return x && typeof x === 'object' ? x : v; } catch { return v; }
+};
 const parsed = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, SHAPED.has(k) ? unjson(v) : v]));
 function fixShapes(m) {
   const out = parsed(m);
@@ -113,7 +149,11 @@ function fixShapes(m) {
   return out;
 }
 function tidyMark(m) {
+  // A bare string is a kind on its own ("check"): some models send that.
+  if (typeof m === 'string' && m.trim()) return { kind: m.trim() };
   if (!isObj(m)) return m;
+  // at, to and tie given as words are a text place.
+  for (const k of ['at', 'to', 'tie']) if (typeof m[k] === 'string' && m[k].trim()) m = { ...m, [k]: { text: m[k].trim() } };
   // An empty field (text: "") is one left out, not a mistake to send back.
   if (Object.values(m).includes('')) m = Object.fromEntries(Object.entries(m).filter(([, v]) => v !== ''));
   m = fixShapes(m);
@@ -222,6 +262,19 @@ export function checkDraw(args) {
 }
 
 const quoted = (list) => list.map((s) => `"${s}"`).join(', ');
+// The closest id, when a model writes "node-1" for "node1" or drops a character: a suggestion, never a substitution.
+const cleanId = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function nearId(id, ids) {
+  const c = cleanId(id);
+  if (!c) return null;
+  let best = null, bd = Infinity;
+  for (const k of ids) {
+    const d = editDistance(c, cleanId(k));
+    if (d < bd) { bd = d; best = k; }
+  }
+  const max = c.length <= 2 ? 0 : Math.max(1, Math.floor(c.length / 3));
+  return best && best !== id && bd <= max ? best : null;
+}
 // Ids that must be there and be different: nodes of a flow, vertices of a figure.
 function idProblems(list, what) {
   const seen = new Set(), out = [];
@@ -277,7 +330,13 @@ const CHECKS = {
   geometry(m) {
     const vs = m.vertices ?? [], ids = new Set(vs.map((v) => v.id));
     if (vs.length < 2) return ['needs vertices (at least 2, each {id, x, y} in your own units, y up).'];
-    const out = idProblems(vs, 'vertices'), known = (id, who) => { if (!ids.has(id)) out.push(`${who}: no vertex has the id "${id}" (vertices: ${quoted([...ids])}).`); };
+    const out = idProblems(vs, 'vertices'), known = (id, who) => {
+      if (ids.has(id)) return;
+      const s = nearId(id, [...ids]);
+      const nospace = String(id).replace(/\s+/g, '');
+      const why = /\s/.test(String(id)) && ids.has(nospace) ? ` (ids can't contain spaces; write "${nospace}")` : s ? `; did you mean "${s}"` : '';
+      out.push(`${who}: no vertex has the id "${id}"${why} (vertices: ${quoted([...ids])}).`);
+    };
     if (!m.lines?.length && !m.circles?.length) out.push('needs lines ({from, to}) or circles ({at, r}) between its vertices.');
     (m.lines ?? []).forEach((l, k) => { known(l.from, `line ${k + 1}`); known(l.to, `line ${k + 1}`); if (l.from === l.to) out.push(`line ${k + 1} goes from "${l.from}" to itself.`); });
     (m.angles ?? []).forEach((a, k) => { for (const id of [a.at, a.from, a.to]) known(id, `angle ${k + 1}`); if (a.at === a.from || a.at === a.to || a.from === a.to) out.push(`angle ${k + 1}: at (its corner), from and to (a point on each arm) must be three different vertices.`); });
@@ -413,13 +472,14 @@ export function partDesc(m) {
   return `${m.kind}${words ? ` ${quote(words)}` : ''}`;
 }
 /** How a quiz answered on screen went, for the model: the score and what was missed. m: the quiz mark as it was
- *  sent to the overlay (each question with `right`); picks: the option chosen for each question, by its place. */
-export function quizNote(m, picks) {
+ *  sent to the overlay (each question with `right`); picks: the option chosen for each question, by its place;
+ *  retried: how many missed questions they just had another go at (0: a full round). */
+export function quizNote(m, picks, retried = 0) {
   const qs = m?.questions ?? [], cut = (t) => `“${String(t).replace(/\s+/g, ' ').slice(0, 100)}”`;
   if (!qs.length) return null;
   const pick = (i) => (Number.isInteger(picks?.[i]) && picks[i] >= 0 && picks[i] < qs[i].options.length ? picks[i] : -1);
   const missed = qs.map((q, i) => (pick(i) === q.right ? null : `${cut(q.text)} (they ${pick(i) < 0 ? 'skipped it' : `picked ${cut(q.options[pick(i)])}`}; the answer is ${cut(q.options[q.right])})`)).filter(Boolean);
-  return `They answered the quiz${m.title ? ` ${cut(m.title)}` : ''} on screen by clicking: ${qs.length - missed.length} of ${qs.length} right.${missed.length ? ` Missed: ${missed.join('; ')}.` : ''}`;
+  return `They answered the quiz${m.title ? ` ${cut(m.title)}` : ''} on screen by clicking: ${qs.length - missed.length} of ${qs.length} right${retried > 0 ? ` after another go at the ${retried} they missed` : ''}.${missed.length ? ` Missed: ${missed.join('; ')}.` : ''}`;
 }
 /** Drawn lists the user changes on the card (#115): ticks, added items and edits. They reach the model as one note with
  *  the next message (note), and the part's description keeps the current items. */
@@ -662,7 +722,10 @@ export function checkFlow(m) {
   if (!links.length) out.push('needs links (each {from, to}: the ids of two nodes).');
   if (m.dir === 'up') out.push('dir for a flow is down or right.');
   links.forEach((l, k) => {
-    for (const end of [l.from, l.to]) if (!ids.has(end)) out.push(`link ${k + 1}: no node has the id "${end}" (nodes: ${quoted([...ids])}).`);
+    for (const end of [l.from, l.to]) if (!ids.has(end)) {
+      const s = nearId(end, [...ids]);
+      out.push(`link ${k + 1}: no node has the id "${end}"${s ? `; did you mean "${s}"` : ''} (nodes: ${quoted([...ids])}).`);
+    }
     if (l.from === l.to) out.push(`link ${k + 1} goes from "${l.from}" to itself.`);
   });
   return out;

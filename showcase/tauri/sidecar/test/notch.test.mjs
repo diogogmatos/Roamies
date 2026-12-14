@@ -21,11 +21,11 @@ const els = [];
 function node(tag) {
   const attrs = {}, kids = [], found = {};
   const base = {
-    tag, attrs, style: { set: [], setProperty(k, v) { this.set.push([k, v]); } }, dataset: {}, textContent: '', hidden: false, isConnected: true, width: 0, height: 0,
+    tag, attrs, style: { set: [], setProperty(k, v) { this.set.push([k, v]); } }, dataset: {}, get textContent() { return this.text ?? ''; }, set textContent(v) { kids.length = 0; this.text = v; }, hidden: false, isConnected: true, width: 0, height: 0,
     classList: { set: new Set(), add(...c) { c.forEach((x) => this.set.add(x)); }, remove(...c) { c.forEach((x) => this.set.delete(x)); }, contains(c) { return this.set.has(c); }, toggle(c, on) { if (on ?? !this.set.has(c)) this.set.add(c); else this.set.delete(c); return this.set.has(c); } },
     setAttribute(k, v) { attrs[k] = String(v); }, getAttribute: (k) => attrs[k] ?? null,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 500, bottom: 60, width: 500, height: 60 }),
-    querySelector: (q) => (found[q] ??= node('div')), querySelectorAll: () => [], appendChild: (c) => kids.push(c), append: (...c) => kids.push(...c),
+    querySelector: (q) => (found[q] ??= node('div')), querySelectorAll: () => [], appendChild: (c) => { kids.push(c); c.remove = () => kids.splice(kids.indexOf(c), 1); }, append: (...c) => kids.push(...c),
     replaceChildren(...c) { kids.length = 0; kids.push(...c); }, get children() { return kids; },
     on: {}, addEventListener(t, f) { (this.on[t] ??= []).push(f); }, fire(t) { (this.on[t] ?? []).forEach((f) => f({})); }, animate: () => ({ cancel: noop }), getAnimations: () => [], getContext: () => new Proxy({}, { get: () => noop }),
     scrollHeight: 0, offsetHeight: 0, offsetWidth: 0, scrollTop: 0, clientHeight: 0,
@@ -81,6 +81,13 @@ R.notch.close(); flush();
 R.notch.prompt('Run npm test?', ['Allow', "Don't allow"], noop);
 flush();
 assert.equal(sr.textContent, 'Run npm test?');
+// The keys that answer it sit in the buttons as keycaps (a lone "Y or N" floated at the card's far edge).
+{
+  const bs = capsule.querySelector('.nc-choices').children;
+  assert.deepEqual(bs.map((b) => b.textContent), ['Allow', "Don't allow"], 'just the buttons, no separate key hint');
+  assert.deepEqual(bs.map((b) => b.children.map((k) => k.textContent)), [['Y'], ['N']]);
+  assert.ok(bs.every((b) => b.children[0].attrs['aria-hidden'] === 'true'), 'the keycap is not part of the button name');
+}
 assert.equal(R.notchHit(100, 20), true, 'Allow buttons take clicks');
 assert.equal(R.notchHit(900, 20), false, 'outside it, never');
 assert.equal(R.notchTakes(), true, 'Linux gets its box as a click area while it has buttons');
@@ -143,26 +150,31 @@ R.notch.close(); flush(); frames();
   assert.equal(choices.hidden, true, 'answered, they go');
   assert.match(capsule.querySelector('.nc-text').children.map((c) => c.textContent).join('\n'), /More words\./, 'the words that came meanwhile show after');
 }
-// Rating a reply: Good / Wrong under a rated reply only, never during an Allow question, and gone with a new turn.
+// Rating a reply: Was this right? Yes / No under a rated reply only, never during an Allow question, and gone with a
+// new turn. Either answer is acknowledged where the buttons were.
 R.notch.close(); flush(); frames();
 {
   const rate = capsule.querySelector('.nc-rate'), choices = capsule.querySelector('.nc-choices');
   const said = [];
   R.notch.think(); R.notch.text('Exported 3 frames.'); R.notch.done({ rate: (good) => said.push(good) });
-  assert.equal(rate.hidden, false, 'a rated reply shows Good and Wrong');
-  assert.deepEqual(rate.children.map((b) => b.textContent), ['Good', 'Wrong']);
+  assert.equal(rate.hidden, false, 'a rated reply shows Yes and No');
+  assert.deepEqual(rate.children.map((b) => b.textContent), ['Was this right?', 'Yes', 'No']);
+  assert.deepEqual(rate.children.slice(1).map((b) => b.attrs['aria-label']), ['Yes, that was right', 'No, that was wrong']);
+  assert.equal(capsule.querySelector('.nc-label').textContent, 'Done', 'the status says it finished (the pill was left empty)');
   assert.notEqual(choices.hidden, false, 'not the Allow buttons');
   assert.equal(R.notchHit(100, 20), true, 'they take clicks');
-  rate.children[1].fire('click');
-  assert.deepEqual(said, [false], 'Wrong sends once');
-  assert.equal(rate.hidden, true, 'and the buttons go');
+  rate.children[2].fire('click');
+  assert.deepEqual(said, [false], 'No sends once');
+  assert.equal(rate.hidden, false, 'and is acknowledged');
+  assert.equal(rate.children.at(-1).className, 'nc-thanks');
+  assert.match(rate.children.at(-1).textContent, /^Noted/, 'No used to make the buttons vanish without a word');
   R.notch.begin();
   R.notch.text('Done.'); R.notch.done();
   assert.equal(rate.hidden, true, 'a reply that is not rated has none');
   R.notch.begin(); R.notch.text('Done again.'); R.notch.done({ rate: (good) => said.push(good) });
-  rate.children[0].fire('click');
-  assert.deepEqual(said, [false, true], 'Good sends');
-  assert.match(rate.children.map((c) => c.textContent).join(''), /Thanks/, 'and says thanks');
+  rate.children.find((c) => c.textContent === 'Yes').fire('click');
+  assert.deepEqual(said, [false, true], 'Yes sends');
+  assert.match(rate.children.at(-1).textContent, /^Thanks/, 'and says thanks');
   R.notch.begin(); R.notch.text('More.'); R.notch.done({ rate: noop });
   R.notch.think();
   assert.equal(rate.hidden, true, 'a new turn clears them');
@@ -213,6 +225,45 @@ R.notch.close(); flush(); frames();
   await new Promise((r) => setTimeout(r, 2800));
   for (let i = 0; i < 3; i++) rafs.splice(0).forEach((f) => f(performance.now()));
   assert.equal(R.notch.active, false, 'and it still folds away');
+}
+// Keep Replies Up (#213): a reply stays until it's clicked away or Esc, however long it's been; off, it folds away.
+{
+  const later = (ms) => { for (let i = 0; i < 3; i++) rafs.splice(0).forEach((f) => f(performance.now() + ms)); };
+  R.keepReplies = true;
+  R.notch.begin(); R.notch.text('A long answer to read slowly.'); R.notch.done();
+  later(10 * 60_000);
+  assert.equal(R.notch.active, true, 'kept up after ten minutes');
+  R.notch.close(); flush(); frames();
+  R.keepReplies = false;
+  R.notch.begin(); R.notch.text('A short one.'); R.notch.done();
+  later(60_000);
+  assert.equal(R.notch.active, false, 'folds away once read');
+}
+// Text can move to a separate card while the same voice is still queued or between chunks.
+for (const style of ['drop', 'spread']) {
+  R.notch.close(); flush(); frames();
+  R.notch.style = style;
+  let playing = false, ended = false;
+  R.voiceOut = { playing: () => playing, finished: id => id === 's1' && ended && !playing };
+  const advance = ms => rafs.splice(0).forEach(f => f(performance.now() + ms));
+  R.notch.begin(); R.notch.text('First');
+  const first = capsule.querySelector('.nc-text').children[0];
+  R.notch.text(' line.');
+  assert.equal(capsule.querySelector('.nc-text').children[0], first, 'streaming retains the line');
+  R.notch.text('\n\nSecond line.\n'); R.notch.done(); frames();
+  assert.deepEqual(capsule.querySelector('.nc-text').children.map(c => c.textContent), ['First line.', '\u200b', 'Second line.']);
+  R.notch.begin(); R.notch.reset(); R.notch.tool('Writing it up'); R.notch.done({ speech: 's1' });
+  advance(5000); assert.ok(R.notch.active, 'waiting for the first chunk');
+  playing = true; advance(6000); playing = false; advance(12000);
+  assert.equal(capsule.dataset.mode, 'talk', 'long pause between chunks');
+  ended = playing = true; advance(18000); assert.ok(R.notch.active, 'last chunk still playing');
+  playing = false; advance(20000); assert.equal(R.notch.active, false, 'empty capsule closes after playback');
+  flush(); frames();
+  ended = false; R.notch.say('Ready.', 's1'); advance(30000);
+  assert.ok(R.notch.active); ended = true; advance(30100);
+  assert.equal(capsule.querySelector('.nc-label').textContent, 'Done');
+  advance(35000); assert.equal(R.notch.active, false);
+  delete R.voiceOut;
 }
 // Regression (#134): Linux's WebKitGTK drew the liquid pour (SVG blur and threshold filters) as a solid black shape
 // that broke into stripes, so on Linux the capsule opens without it; elsewhere it still pours.

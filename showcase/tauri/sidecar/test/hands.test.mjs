@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 if (!['darwin', 'win32'].includes(process.platform)) { console.log('hands tests: skipped (macOS and Windows only)'); process.exit(0); }
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roamies-hands-test-'));
@@ -26,10 +27,13 @@ if (a[0] === 'find-text') o = { ok: true, matches: [{ text: a[2], match: 'exact'
 if (a[0] === 'ui') o = { ok: true, window: win, controls: [], texts: [], note: 'Nothing to list.' };
 if (a[0] === 'front') { if (win.slowFront) { const t = Date.now(); while (Date.now() - t < 2000); } o = { ok: true, app: win.app, title: win.title, ...(win.url ? { url: win.url } : {}) }; }
 if (a[0] === 'capture') { fs.writeFileSync(a[1], 'x'); o = { ok: true, file: a[1], window: win, pixels: [800, 600] }; }
+// A helper that dies before it answers (#238: Python failing to start in the AppImage), and one that answers nothing.
+if (a[0] === 'act' && JSON.parse(a[1]).app === 'CrashTest') { console.error('@' + JSON.stringify({ ev: 'start', steps: 1 })); console.error("Fatal Python error: Failed to import encodings module\\nModuleNotFoundError: No module named 'encodings'"); process.exit(1); }
+if (a[0] === 'act' && JSON.parse(a[1]).app === 'SilentTest') process.exit(0);
 console.log(JSON.stringify(o));
 `);
 process.env.ROAMIES_HANDS = fake;
-const { createTools } = await import('../tools.mjs');
+const { createTools, handsEnv } = await import('../tools.mjs');
 const noop = async () => {};
 const { tools } = createTools({ allowActions: () => true, ui: () => {}, ask: async () => false, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'Test' });
 const tool = (n) => tools.find((t) => t.name === n);
@@ -46,6 +50,27 @@ assert.ok(!calls().some((c) => c[0] === 'capture'), 'no window pictures taken wh
 // Regression: only a read_window step failed the call; it reads the window instead.
 assert.match(await tool('act_in_app').execute({ target: 'TextEdit', steps: [{ do: 'read_window' }] }, ctx), /^TextEdit — notes\.txt/);
 assert.ok(!calls().some((c) => c[0] === 'act' && JSON.parse(c[1]).steps.length === 0), 'no empty act sent');
+
+// A helper that ends without an answer fails the call with its exit code and last words, instead of an empty "{}"
+// that read as done (#238). Its live "@" progress lines stay out of the message.
+await assert.rejects(tool('act_in_app').execute({ target: 'CrashTest', steps: [{ do: 'key', key: 'cmd+a' }] }, ctx),
+  (e) => /^hands helper failed \(exit code 1\): Fatal Python error[^]*No module named 'encodings'$/.test(e.message) && !e.message.includes('@'));
+await assert.rejects(tool('act_in_app').execute({ target: 'SilentTest', steps: [{ do: 'key', key: 'cmd+a' }] }, ctx),
+  (e) => e.message === 'hands helper failed (exit code 0): no output');
+
+// Run from an AppImage on Linux, the helper doesn't get the AppImage's PYTHONHOME and PYTHONPATH (#238); anywhere
+// else its environment is passed on as it is.
+{
+  const env = { PATH: '/usr/bin', APPIMAGE: '/home/me/Roamies.AppImage', PYTHONHOME: '/tmp/.mount_Roami/usr/', PYTHONPATH: '/tmp/.mount_Roami/usr/share/pyshared/:' };
+  assert.deepEqual(handsEnv(env, 'linux'), { PATH: '/usr/bin', APPIMAGE: '/home/me/Roamies.AppImage' });
+  assert.equal(env.PYTHONHOME, '/tmp/.mount_Roami/usr/', "the sidecar's own environment is left alone");
+  assert.deepEqual(handsEnv({ PATH: '/usr/bin', APPDIR: '/tmp/.mount_Roami', PYTHONHOME: '/x' }, 'linux'), { PATH: '/usr/bin', APPDIR: '/tmp/.mount_Roami' });
+  const own = { ...env };
+  delete own.APPIMAGE;
+  assert.equal(handsEnv(own, 'linux'), own, 'not an AppImage: a Python set up on purpose is kept');
+  assert.equal(handsEnv(env, 'darwin'), env);
+  assert.equal(handsEnv(env, 'win32'), env);
+}
 
 // Screenshots ask the helper to shrink to 1568 px and use the size it reports.
 fs.writeFileSync(log, '');
@@ -85,12 +110,42 @@ assert.equal(calls().find((c) => c[0] === 'capture').length, 4, 'no preview thum
   await tool('take_screenshot').execute({ target: 'TextEdit' }, ctx);
   fs.writeFileSync(log, '');
   await tool('act_in_app').execute({ target: 'TextEdit', steps: [{ do: 'hover', x: 400, y: 300 }] }, ctx);
-  assert.deepEqual(JSON.parse(calls().find((c) => c[0] === 'act')[1]).steps[0], { do: 'hover', x: 400, y: 300, global: true });
+  assert.deepEqual(JSON.parse(calls().find((c) => c[0] === 'act')[1]).steps[0], { do: 'hover', x: 400, y: 300, global: true, rel: [400, 300] });
 }
 
 // An app that isn't installed: one clear answer instead of "No matching window".
 await assert.rejects(tool('act_in_app').execute({ target: 'NoSuchAppRoamiesTest', steps: [{ do: 'key', key: 'return' }] }, ctx), /no app called "NoSuchAppRoamiesTest"/);
 await assert.rejects(tool('open').execute({ target: 'NoSuchAppRoamiesTest' }, ctx), /no app called "NoSuchAppRoamiesTest"/);
+
+// #159: steps sent as JSON text, or a single step, are read as the list; a missing file (path or file:// link) says so.
+{
+  const params = tool('act_in_app').parameters;
+  assert.deepEqual(params.parse({ target: 'X', steps: '[{"do":"key","key":"return"}]' }).steps, [{ do: 'key', key: 'return' }]);
+  assert.deepEqual(params.parse({ target: 'X', steps: { do: 'click_text', text: 'New issue' } }).steps, [{ do: 'click_text', text: 'New issue' }]);
+  assert.throws(() => params.parse({ target: 'X', steps: 'click New issue' }));
+  // #240: near-JSON as free models write it (Nemotron's Python-style list) is read too; plain words still aren't.
+  const want = [{ do: 'click_text', text: 'Graph of function and its inverse' }];
+  for (const sent of [
+    "[{'do': 'click_text', 'text': 'Graph of function and its inverse'}]",
+    '[{"do": "click_text", "text": "Graph of function and its inverse",}]',
+    '```json\n[{"do":"click_text","text":"Graph of function and its inverse"}]\n```',
+    JSON.stringify(JSON.stringify(want)),
+    "[{do: 'click_text', text: 'Graph of function and its inverse'}]",
+    "{'do': 'click_text', 'text': 'Graph of function and its inverse'}",
+  ]) assert.deepEqual(params.parse({ target: 'X', steps: sent }).steps, want, sent);
+  assert.deepEqual(params.parse({ target: 'X', steps: "[{'do': 'type', 'text': 'it\\'s \"x\"\\n'}, {'do': 'scroll', 'to_end': True}]" }).steps, [{ do: 'type', text: 'it\'s "x"\n' }, { do: 'scroll', to_end: true }]);
+  const { unjson } = await import('../draw.mjs');
+  assert.deepEqual(unjson("{'a': None, 'b': False}"), { a: null, b: false });
+  for (const text of ['[Home]', '{name}', "['unclosed", '"just words"', 'plain']) assert.equal(unjson(text), text, 'text that isn\'t a list stays text');
+  // Text that isn't a list fails as "expected array", not as text that is too long.
+  const why = params.safeParse({ target: 'X', steps: '[click the graph, then scroll down to see the whole thing please]' });
+  assert.equal(why.success, false);
+  assert.doesNotMatch(JSON.stringify(why.error.issues), /too_big|characters/);
+  assert.throws(() => params.parse({ target: 'X', steps: [] }), /too_small|>=1/);
+  const gone = path.join(path.dirname(fileURLToPath(import.meta.url)), 'roamies-test-no-such-page.html'); // the run's HOME is a temp folder, which open refuses
+  await assert.rejects(tool('open').execute({ target: gone }, ctx), /nothing at .*no such file/);
+  await assert.rejects(tool('open').execute({ target: pathToFileURL(gone).href }, ctx), /nothing at .*no such file/);
+}
 
 // A bare web address opens as a link (in the app asked for), not as an app called "example.com".
 const opened = await tool('open').execute({ target: 'example.invalid-tld-roamies.test', app: 'NoSuchAppRoamiesTest' }, ctx).catch((e) => String(e.message));

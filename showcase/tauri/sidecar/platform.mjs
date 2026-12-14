@@ -78,17 +78,18 @@ export const hasWakeWord = (platform) => platform === 'darwin' || needsVoiceMode
 
 /** Whether the hands helper's tools are on: always on macOS (they explain what's missing), elsewhere when the
  *  helper is there (Roamies sets ROAMIES_HANDS to it). */
-export const hasHands = (platform, hands) => platform === 'darwin' || !!hands;
+export const hasHands = (platform, hands, env = process.env) => platform === 'darwin' || (!!hands && (platform !== 'linux' || !!env.HYPRLAND_INSTANCE_SIGNATURE));
 
 /** Ask About an Area (the snap shortcut and menu item): the helper's area selection, on macOS and Windows.
  *  Linux has no hands helper yet, so none of the three below. */
-export const canSnap = (platform, hands) => platform === 'darwin' || (platform === 'win32' && !!hands);
+export const canSnap = (platform, hands, env = process.env) => platform === 'darwin' || ((platform === 'win32' || (platform === 'linux' && !!env.HYPRLAND_INSTANCE_SIGNATURE)) && !!hands);
 
 /** Circling something while holding the talk keys: the voice helper draws it, on macOS and Windows. */
 export const canCircle = (platform) => platform === 'darwin' || platform === 'win32';
 
 /** What to say when the voice helper can't use the microphone, from its no_input reason (the Mac helper sends
- *  failed when a mic is there but won't open, and none for a missing mic). */
+ *  failed when a mic is there but won't open, picked when the mic picked in Listening didn't work and the take went
+ *  on another one, and none for a missing mic). */
 export function micTrouble(platform, reason, detail = '') {
   const win = platform === 'win32';
   const sound = win ? 'Settings > System > Sound > Input' : 'your sound settings';
@@ -101,6 +102,8 @@ export function micTrouble(platform, reason, detail = '') {
         : 'The system won\'t let me use the microphone. Check your privacy and sound settings, then try again.';
     case 'lost':
       return 'The microphone cut out: it was unplugged, the input changed, or a Bluetooth headset switched modes. Try again.';
+    case 'picked':
+      return "The microphone you picked in Listening settings isn't sending any sound, so I'm using the automatic one for now. I'll try yours again next time.";
     case 'failed':
       return `I couldn't open the microphone${detail ? ` (${String(detail).slice(0, 120)})` : ''}. Check it is the input picked in ${sound}, then try again.`;
     default:

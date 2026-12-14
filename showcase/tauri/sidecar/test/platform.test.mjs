@@ -42,13 +42,14 @@ assert.ok(hasVoice('darwin') && hasVoice('win32') && hasVoice('linux') && !hasVo
 assert.ok(!needsVoiceModel('darwin') && needsVoiceModel('win32') && needsVoiceModel('linux'));
 // The wake word (#97): Apple's speech on macOS, the Parakeet helper on Windows and Linux.
 assert.ok(hasWakeWord('darwin') && hasWakeWord('win32') && hasWakeWord('linux') && !hasWakeWord('freebsd'));
-// No hands helper on Linux yet: nothing reads or works other apps, no area snap, no circling.
+// Without the helper, nothing reads or works other apps, and there is no area snap or circling.
 assert.ok(!hasHands('linux', '') && !canSnap('linux', '') && !canCircle('linux'));
 
-// Ask About an Area needs the helper's area selection: macOS, and Windows with the helper there.
-assert.ok(canSnap('darwin', '') && canSnap('win32', 'C:\\Roamies\\roamies-hands.exe'));
-assert.ok(!canSnap('win32', '') && !canSnap('linux', '/x/roamies-hands'));
+// Ask About an Area needs the helper's area selection: macOS, and Windows or Linux with the helper there.
+assert.ok(canSnap('darwin', '') && canSnap('win32', 'C:\\Roamies\\roamies-hands.exe') && canSnap('linux', '/x/roamies-hands', { HYPRLAND_INSTANCE_SIGNATURE: 'x' }));
+assert.ok(!canSnap('win32', '') && !canSnap('linux', '') && !canSnap('linux', '/x/roamies-hands', {}));
 assert.ok(hasHands('darwin', '') && hasHands('win32', 'x') && !hasHands('win32', ''));
+assert.ok(hasHands('linux', 'x', { HYPRLAND_INSTANCE_SIGNATURE: 'x' }) && !hasHands('linux', 'x', {}), 'Linux needs Hyprland for the helper');
 assert.ok(canCircle('darwin') && canCircle('win32') && !canCircle('linux'));
 
 // With the helper there, its tools are offered on any system (Windows has one now).
@@ -57,7 +58,7 @@ const names = execFileSync(process.execPath, ['--input-type=module', '-e', `
   const { createTools } = await import(${JSON.stringify(tools)});
   const noop = async () => {};
   const { tools } = createTools({ allowActions: () => false, ui: () => {}, ask: noop, openUrl: noop, onCommitments: noop, showList: noop, fmtWhen: String, commitmentsText: () => '', userName: 'T' });
-  console.log(tools.map((t) => t.name).join(','));`], { env: { ...process.env, ROAMIES_HANDS: 'fake-hands.mjs' }, encoding: 'utf8' }).trim().split(',');
+  console.log(tools.map((t) => t.name).join(','));`], { env: { ...process.env, ROAMIES_HANDS: 'fake-hands.mjs', HYPRLAND_INSTANCE_SIGNATURE: 'test' }, encoding: 'utf8' }).trim().split(',');
 for (const n of ['list_windows', 'read_window', 'act_in_app']) assert.ok(names.includes(n), `${n} is offered with the helper`);
 // The microphone: each reason the voice helper gives gets its own advice, not "I can't find a microphone".
 assert.match(micTrouble('darwin'), /^I can't find a microphone\. Plug one in and try again\.$/, 'the Mac helper sends no reason');
@@ -69,6 +70,7 @@ assert.match(micTrouble('win32', 'blocked'), /Let desktop apps access your micro
 assert.match(micTrouble('win32', 'blocked'), /antivirus or work settings/, 'when the switches are already on');
 assert.ok(!/Windows/.test(micTrouble('linux', 'blocked')));
 assert.match(micTrouble('win32', 'lost'), /Bluetooth/);
+assert.match(micTrouble('darwin', 'picked'), /picked in Listening settings isn't sending any sound, so I'm using the automatic one/, 'a picked mic that sent nothing: the take went on another (#262)');
 assert.match(micTrouble('win32', 'failed', 'unsupported sample format I48'), /\(unsupported sample format I48\)/);
 assert.ok(micTrouble('win32', 'failed', 'x'.repeat(500)).length < 300, 'the system\'s words are cut short');
 for (const r of ['busy', 'blocked', 'lost', 'failed']) assert.ok(!/can't find a microphone/.test(micTrouble('win32', r)), `${r} isn't reported as a missing mic`);
